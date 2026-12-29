@@ -29,12 +29,15 @@ jobs:
 
       - name: Build TinyASR from source
         if: steps.tinyasr.outputs.cache-hit != 'true'
-        run: bash scripts/build-tinyasr.sh
+        run: |
+          set -o pipefail
+          bash scripts/build-tinyasr.sh 2>&1 | tee build.log
 
       - name: Generate Xcode project
         run: |
+          set -o pipefail
           brew install xcodegen
-          xcodegen generate
+          xcodegen generate 2>&1 | tee -a build.log
 
       - name: App Store Connect key
         env:
@@ -45,6 +48,7 @@ jobs:
 
       - name: Archive
         run: |
+          set -o pipefail
           xcodebuild archive \
             -project Tolmach.xcodeproj -scheme Tolmach -configuration Release \
             -destination 'generic/platform=iOS' \
@@ -53,10 +57,11 @@ jobs:
             -authenticationKeyPath "$RUNNER_TEMP/keys/AuthKey.p8" \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            CURRENT_PROJECT_VERSION=${{ github.run_number }}
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} 2>&1 | tee -a build.log
 
       - name: Upload to TestFlight
         run: |
+          set -o pipefail
           /usr/libexec/PlistBuddy -c "Set :teamID $TEAM_ID" ExportOptions.plist
           xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/Tolmach.xcarchive" \
@@ -65,7 +70,11 @@ jobs:
             -allowProvisioningUpdates \
             -authenticationKeyPath "$RUNNER_TEMP/keys/AuthKey.p8" \
             -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 | tee -a build.log
+
+      - name: Report errors
+        if: failure()
+        run: bash scripts/report-errors.sh build.log
 
       - name: Remove the key
         if: always()
