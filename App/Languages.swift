@@ -36,4 +36,12 @@ struct Lang: Identifiable, Hashable {
     static func byCode(_ code: String?) -> Lang? {
         all.first { $0.code == code }
     }
+
+    /// The Translation framework names languages with regions and scripts ("en-US", "zh-Hans"):
+    /// the system's own value for this language, or nil when iOS cannot translate it.
+    func translationLanguage(in supported: [Locale.Language]) -> Locale.Language? {
+        let candidates = supported.filter { $0.languageCode?.identifier == code }
+        let preferred = Locale.Language(identifier: apple)
+        return candidates.first { $0.maximalIdentifier == preferred.maximalIdentifier } ?? candidates.first
+    }
 }

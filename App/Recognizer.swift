@@ -1,36 +1,64 @@
 import Foundation
 
-/// Owns the TinyASR model and the live session; all native calls run on one serial queue.
+/// Owns the TinyASR models and the live session; all native calls run on one serial queue.
+/// It can hold several languages ("sources") and switch the session between them.
 final class Recognizer: @unchecked Sendable {
+    struct Source: Sendable {
+        let pack: String       // TinyASR pack name
+        let path: String       // the unpacked .tzf file
+        let language: String   // one language of that pack
+    }
+
     private let queue = DispatchQueue(label: "tolmach.asr", qos: .userInitiated)
-    private var model: ASRModel?
-    private var pack: String?
+    private var models: [String: ASRModel] = [:]   // by pack, kept between runs
+    private var sources: [Source] = []
     private var session: ASRSession?
+    private var current = 0
 
     private let lock = NSLock()
     private var backlog = 0   // samples waiting in the queue
 
-    /// Set once, before `open`. Called on the main thread, in order.
-    var onEvents: (@MainActor ([ASREvent]) -> Void)?
+    /// Set once. Called on the main thread, in order: events, the source they belong to, and
+    /// whether they are the last ones of that session.
+    var onEvents: (@MainActor (_ events: [ASREvent], _ source: Int, _ final: Bool) -> Void)?
+    var onFailure: (@MainActor (String) -> Void)?
 
-    /// Loads the pack (kept in memory between runs while it is the same one) and starts a session.
-    func open(pack: String, asrPath: String, vadPath: String, language: String) async throws {
+    /// Loads the packs that are not in memory yet and starts a session for `sources[start]`.
+    func open(sources: [Source], vadPath: String, start: Int) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 do {
                     self.session = nil
-                    if self.model == nil || self.pack != pack {
-                        self.model = nil
-                        self.model = try ASRModel(asrPath: asrPath, vadPath: vadPath)
-                        self.pack = pack
+                    let needed = Set(sources.map { $0.pack })
+                    self.models = self.models.filter { needed.contains($0.key) }
+                    for source in sources where self.models[source.pack] == nil {
+                        self.models[source.pack] = try ASRModel(asrPath: source.path, vadPath: vadPath)
                     }
-                    guard let model = self.model else { throw ASRError(message: "Модель не загружена") }
-                    self.session = try ASRSession(model: model, language: language)
+                    self.sources = sources
+                    try self.startSession(start)
                     continuation.resume()
                 } catch {
-                    self.model = nil
-                    self.pack = nil
+                    self.session = nil
+                    self.models = [:]
+                    self.sources = []
                     continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Ends the current session (its last words come out as final events) and listens in another language.
+    func switchTo(_ index: Int) {
+        queue.async {
+            guard index < self.sources.count, index != self.current || self.session == nil else { return }
+            self.finishCurrent()
+            do {
+                try self.startSession(index)
+            } catch {
+                let handler = self.onFailure
+                let message = error.localizedDescription
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { handler?(message) }
                 }
             }
         }
@@ -50,23 +78,33 @@ final class Recognizer: @unchecked Sendable {
             self.backlog -= samples.count
             self.lock.unlock()
             guard let session = self.session, let events = try? session.push(samples), !events.isEmpty else { return }
-            self.deliver(events)
+            self.deliver(events, source: self.current, final: false)
         }
     }
 
     /// Ends the session; what was still open comes out as the last events.
     func close() {
-        queue.async {
-            guard let session = self.session else { return }
-            self.session = nil
-            if let events = try? session.finish(), !events.isEmpty { self.deliver(events) }
-        }
+        queue.async { self.finishCurrent() }
     }
 
-    private func deliver(_ events: [ASREvent]) {
+    private func startSession(_ index: Int) throws {
+        let source = sources[index]
+        guard let model = models[source.pack] else { throw ASRError(message: "Модель не загружена") }
+        session = try ASRSession(model: model, language: source.language)
+        current = index
+    }
+
+    private func finishCurrent() {
+        guard let session else { return }
+        self.session = nil
+        let events = (try? session.finish()) ?? []
+        deliver(events, source: current, final: true)
+    }
+
+    private func deliver(_ events: [ASREvent], source: Int, final: Bool) {
         let handler = onEvents
         DispatchQueue.main.async {
-            MainActor.assumeIsolated { handler?(events) }
+            MainActor.assumeIsolated { handler?(events, source, final) }
         }
     }
 }

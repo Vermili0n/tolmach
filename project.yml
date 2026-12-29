@@ -24,6 +24,15 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSMicrophoneUsageDescription: Микрофон нужен, чтобы слышать речь вокруг и переводить её.
+        NSCameraUsageDescription: Камера нужна, чтобы считать код собеседника и соединить телефоны.
+        NSLocalNetworkUsageDescription: Локальная сеть нужна, чтобы соединить два телефона для разговора без интернета.
+        NSBonjourServices:
+          - _tolmach-duo._tcp
+          - _tolmach-duo._udp
+        CFBundleURLTypes:
+          - CFBundleURLName: tolmach
+            CFBundleURLSchemes:
+              - tolmach
         UIBackgroundModes:
           - audio
         ITSAppUsesNonExemptEncryption: false

@@ -1,32 +1,100 @@
 import AVFoundation
 
 /// Speaks translated sentences one after another with the system voices (offline).
+/// A sentence can be "loud": it goes out of the phone's own loudspeaker even with headphones on,
+/// for the other person to hear. Use from the main thread.
 final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
-    private let synthesizer = AVSpeechSynthesizer()
-    private var queued = 0
+    private struct Item {
+        let text: String
+        let voiceLanguage: String
+        let languageCode: String
+        let loud: Bool
+    }
 
-    /// Called on the main thread when speech starts (true) and when the queue runs empty (false).
-    var onBusy: (@MainActor (Bool) -> Void)?
+    private let synthesizer = AVSpeechSynthesizer()
+    private var waiting: [Item] = []
+    private var current: AVSpeechUtterance?
+    private var switching = false   // the output is being moved, the sentence has not started yet
+    private var loudNow = false
+    private var epoch = 0           // grows on stop: late callbacks of earlier speech are ignored
+
+    /// Called on the main thread: speech starts (true, and whether it is loud) or the queue ran empty (false).
+    var onBusy: (@MainActor (_ busy: Bool, _ loud: Bool) -> Void)?
 
     override init() {
         super.init()
         synthesizer.delegate = self
     }
 
-    /// Call on the main thread.
-    func speak(_ text: String, voiceLanguage: String, languageCode: String) {
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = Self.bestVoice(voiceLanguage: voiceLanguage, languageCode: languageCode)
-        // Speak a little faster than the default, and faster still when sentences pile up.
-        let speedUp: Float = queued >= 2 ? 0.10 : (queued == 1 ? 0.06 : 0.03)
-        utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, AVSpeechUtteranceDefaultSpeechRate + speedUp)
-        queued += 1
-        if queued == 1 { report(true) }
-        synthesizer.speak(utterance)
+    func speak(_ text: String, voiceLanguage: String, languageCode: String, loud: Bool = false) {
+        waiting.append(Item(text: text, voiceLanguage: voiceLanguage, languageCode: languageCode, loud: loud))
+        pump()
     }
 
     func stop() {
+        epoch += 1
+        waiting.removeAll()
+        current = nil
+        switching = false
         synthesizer.stopSpeaking(at: .immediate)
+        setLoud(false)
+        report(false, loud: false)
+    }
+
+    private func pump() {
+        guard current == nil, !switching, !waiting.isEmpty else { return }
+        let item = waiting.removeFirst()
+        let behind = waiting.count
+        report(true, loud: item.loud)   // the microphone closes before the sound starts
+        if item.loud == loudNow {
+            begin(item, behind: behind)
+            return
+        }
+        // Moving the sound between headphones and loudspeaker takes a moment: wait, or the first word is cut.
+        setLoud(item.loud)
+        switching = true
+        let started = epoch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            guard self.epoch == started else { return }
+            self.switching = false
+            self.begin(item, behind: behind)
+        }
+    }
+
+    private func begin(_ item: Item, behind: Int) {
+        let utterance = AVSpeechUtterance(string: item.text)
+        utterance.voice = Self.bestVoice(voiceLanguage: item.voiceLanguage, languageCode: item.languageCode)
+        // A little faster than the default, and faster still when sentences pile up.
+        let speedUp: Float = behind >= 2 ? 0.10 : (behind == 1 ? 0.06 : 0.03)
+        utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, AVSpeechUtteranceDefaultSpeechRate + speedUp)
+        current = utterance
+        synthesizer.speak(utterance)
+    }
+
+    private func finished(_ utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async {
+            guard utterance === self.current else { return }
+            self.current = nil
+            if self.waiting.isEmpty {
+                self.setLoud(false)
+                self.report(false, loud: false)
+            } else {
+                self.pump()
+            }
+        }
+    }
+
+    private func setLoud(_ loud: Bool) {
+        guard loud != loudNow else { return }
+        loudNow = loud
+        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(loud ? .speaker : .none)
+    }
+
+    private func report(_ busy: Bool, loud: Bool) {
+        let handler = onBusy
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { handler?(busy, loud) }
+        }
     }
 
     private static func bestVoice(voiceLanguage: String, languageCode: String) -> AVSpeechSynthesisVoice? {
@@ -37,25 +105,11 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
         return pool.max { $0.quality.rawValue < $1.quality.rawValue } ?? AVSpeechSynthesisVoice(language: voiceLanguage)
     }
 
-    private func finishedOne() {
-        DispatchQueue.main.async {
-            self.queued = max(0, self.queued - 1)
-            if self.queued == 0 { self.report(false) }
-        }
-    }
-
-    private func report(_ busy: Bool) {
-        let handler = onBusy
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated { handler?(busy) }
-        }
-    }
-
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        finishedOne()
+        finished(utterance)
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        finishedOne()
+        finished(utterance)
     }
 }
