@@ -1,0 +1,9 @@
+# Made by the build: the native library, the Xcode project, Info.plist
+.build/
+Vendor/
+build/
+Support/
+*.xcodeproj/
+DerivedData/
+.DS_Store
+*.p8

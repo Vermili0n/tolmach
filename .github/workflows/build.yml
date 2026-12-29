@@ -1,0 +1,48 @@
+# Checks that the app compiles for iPhone. Needs no Apple account: nothing is signed.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      BUNDLE_ID: ${{ vars.BUNDLE_ID || 'app.tolmach.dev' }}
+      TEAM_ID: ${{ vars.TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache TinyASR
+        id: tinyasr
+        uses: actions/cache@v4
+        with:
+          path: Vendor/tinyasr
+          key: tinyasr-${{ hashFiles('scripts/build-tinyasr.sh') }}
+
+      - name: Build TinyASR from source
+        if: steps.tinyasr.outputs.cache-hit != 'true'
+        run: |
+          set -o pipefail
+          bash scripts/build-tinyasr.sh 2>&1 | tee build.log
+
+      - name: Generate Xcode project
+        run: |
+          set -o pipefail
+          brew install xcodegen
+          xcodegen generate 2>&1 | tee -a build.log
+
+      - name: Compile
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Tolmach.xcodeproj -scheme Tolmach -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee -a build.log
+
+      - name: Report errors
+        if: failure()
+        run: bash scripts/report-errors.sh build.log
